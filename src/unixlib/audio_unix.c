@@ -27,6 +27,7 @@
 #include <ntstatus.h>
 #include <unixlib.h>
 
+#include <errno.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdbool.h>
@@ -143,7 +144,8 @@ typedef struct client_ctx
     pthread_mutex_t prod_mutex;
     pthread_mutex_t mutex;
     pthread_cond_t  ready;
-    pthread_cond_t  done;
+    pthread_cond_t  replied;
+    pthread_cond_t  consumed;
     bool            sync_init;
     bool            rt_raised;     /* pump SCHED_FIFO self-raise done (one-shot) */
     bool            want_realtime; /* config.ini realtime, env overrides */
@@ -156,7 +158,7 @@ typedef struct client_ctx
     pa_wait_params  evt;
     uint32_t        produced;
     bool            admitted;
-    bool            cycle_complete;
+    uint32_t        consumed_seq;
     int32_t         result;
 } client_ctx;
 
@@ -174,28 +176,54 @@ port_get(pa_handle handle)
 
 /* Bridge synchronization. */
 
+static int
+bridge_mutex_init(pthread_mutex_t *mutex)
+{
+    pthread_mutexattr_t attr;
+    int                 rc = EINVAL;
+
+    if (!pthread_mutexattr_init(&attr))
+    {
+        if (!pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT))
+            rc = pthread_mutex_init(mutex, &attr);
+        pthread_mutexattr_destroy(&attr);
+    }
+    if (!rc)
+        return 0;
+
+    return pthread_mutex_init(mutex, NULL);
+}
+
 static bool
 bridge_init(client_ctx *cc)
 {
     pthread_condattr_t attr;
     int                rc;
-    if (pthread_mutex_init(&cc->prod_mutex, NULL))
+    if (bridge_mutex_init(&cc->prod_mutex))
         return false;
-    if (pthread_mutex_init(&cc->mutex, NULL))
+    if (bridge_mutex_init(&cc->mutex))
         goto err_prod;
     if (pthread_cond_init(&cc->ready, NULL))
         goto err_mutex;
     pthread_condattr_init(&attr);
     pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
-    rc = pthread_cond_init(&cc->done, &attr);
-    pthread_condattr_destroy(&attr);
+    rc = pthread_cond_init(&cc->replied, &attr);
     if (rc)
         goto err_ready;
+
+    rc = pthread_cond_init(&cc->consumed, &attr);
+    if (rc)
+        goto err_done;
+
+    pthread_condattr_destroy(&attr);
     cc->sync_init = true;
     return true;
 
+err_done:
+    pthread_cond_destroy(&cc->replied);
 err_ready:
     pthread_cond_destroy(&cc->ready);
+    pthread_condattr_destroy(&attr);
 err_mutex:
     pthread_mutex_destroy(&cc->mutex);
 err_prod:
@@ -209,15 +237,15 @@ bridge_reset(client_ctx *cc)
     if (!cc->sync_init)
         return;
     pthread_mutex_lock(&cc->mutex);
-    cc->pending        = false;
-    cc->delivered      = false;
-    cc->reply_ready    = false;
-    cc->shutdown       = false;
-    cc->rt_raised      = false;
-    cc->produced       = 0;
-    cc->admitted       = false;
-    cc->cycle_complete = false;
-    cc->result         = 0;
+    cc->pending      = false;
+    cc->delivered    = false;
+    cc->reply_ready  = false;
+    cc->shutdown     = false;
+    cc->rt_raised    = false;
+    cc->produced     = 0;
+    cc->admitted     = false;
+    cc->consumed_seq = cc->seq;
+    cc->result       = 0;
     pthread_mutex_unlock(&cc->mutex);
 }
 
@@ -228,13 +256,14 @@ bridge_shutdown(client_ctx *cc)
     if (!cc->sync_init)
         return;
     pthread_mutex_lock(&cc->mutex);
-    cc->shutdown       = true;
-    cc->pending        = false;
-    cc->reply_ready    = true;
-    cc->admitted       = false;
-    cc->cycle_complete = true;
+    cc->shutdown     = true;
+    cc->pending      = false;
+    cc->reply_ready  = true;
+    cc->admitted     = false;
+    cc->consumed_seq = cc->seq;
     pthread_cond_broadcast(&cc->ready);
-    pthread_cond_broadcast(&cc->done);
+    pthread_cond_broadcast(&cc->replied);
+    pthread_cond_broadcast(&cc->consumed);
     pthread_mutex_unlock(&cc->mutex);
 }
 
@@ -244,7 +273,8 @@ bridge_destroy(client_ctx *cc)
     if (!cc->sync_init)
         return;
     bridge_shutdown(cc);
-    pthread_cond_destroy(&cc->done);
+    pthread_cond_destroy(&cc->consumed);
+    pthread_cond_destroy(&cc->replied);
     pthread_cond_destroy(&cc->ready);
     pthread_mutex_destroy(&cc->mutex);
     pthread_mutex_destroy(&cc->prod_mutex);
@@ -267,18 +297,16 @@ bridge_invoke_locked(client_ctx *cc, uint32_t kind, uint32_t index, uint32_t nfr
         return 0;
     }
     memset(&cc->evt, 0, sizeof(cc->evt));
-    cc->evt.version    = PIPEASIO_UNIX_ABI_VERSION;
-    cc->evt.seq        = ++cc->seq;
-    cc->evt.kind       = kind;
-    cc->evt.index      = index;
-    cc->evt.nframes    = nframes;
-    cc->evt.time_nsec  = pa_i64_from(time_nsec);
-    cc->evt.value      = value;
-    cc->pending        = true;
-    cc->delivered      = false;
-    cc->reply_ready    = false;
-    cc->cycle_complete = false;
-    pthread_cond_signal(&cc->ready);
+    cc->evt.version   = PIPEASIO_UNIX_ABI_VERSION;
+    cc->evt.seq       = ++cc->seq;
+    cc->evt.kind      = kind;
+    cc->evt.index     = index;
+    cc->evt.nframes   = nframes;
+    cc->evt.time_nsec = pa_i64_from(time_nsec);
+    cc->evt.value     = value;
+    cc->pending       = true;
+    cc->delivered     = false;
+    cc->reply_ready   = false;
     clock_gettime(CLOCK_MONOTONIC, &deadline);
     deadline.tv_nsec += cc->rt_deadline_ns > 0 ? cc->rt_deadline_ns : PAU_RT_DEADLINE_FLOOR_NS;
     while (deadline.tv_nsec >= 1000000000L)
@@ -286,10 +314,13 @@ bridge_invoke_locked(client_ctx *cc, uint32_t kind, uint32_t index, uint32_t nfr
         deadline.tv_nsec -= 1000000000L;
         ++deadline.tv_sec;
     }
+    pthread_mutex_unlock(&cc->mutex);
+    pthread_cond_signal(&cc->ready);
+    pthread_mutex_lock(&cc->mutex);
     while (!cc->reply_ready && !cc->shutdown)
     {
-        int rc = cc->delivered ? pthread_cond_wait(&cc->done, &cc->mutex)
-                               : pthread_cond_timedwait(&cc->done, &cc->mutex, &deadline);
+        int rc = cc->delivered ? pthread_cond_wait(&cc->replied, &cc->mutex)
+                               : pthread_cond_timedwait(&cc->replied, &cc->mutex, &deadline);
         if (rc && !cc->delivered)
         {
             cc->pending = false;
@@ -304,9 +335,8 @@ bridge_invoke_locked(client_ctx *cc, uint32_t kind, uint32_t index, uint32_t nfr
     }
     if (kind != PAU_CB_BUFFER_SWITCH)
     {
-        cc->pending        = false;
-        cc->cycle_complete = true;
-        pthread_cond_broadcast(&cc->done);
+        cc->pending      = false;
+        cc->consumed_seq = cc->seq;
     }
     pthread_mutex_unlock(&cc->mutex);
     return produced;
@@ -316,10 +346,10 @@ static void
 bridge_complete_locked(client_ctx *cc)
 {
     pthread_mutex_lock(&cc->mutex);
-    cc->pending        = false;
-    cc->cycle_complete = true;
-    pthread_cond_broadcast(&cc->done);
+    cc->pending      = false;
+    cc->consumed_seq = cc->seq;
     pthread_mutex_unlock(&cc->mutex);
+    pthread_cond_signal(&cc->consumed);
 }
 
 static uint32_t
@@ -913,7 +943,6 @@ unix_wait_callback(void *args)
         p->delivered    = 1;
         p->shutdown     = 0;
         cc->delivered   = true;
-        pthread_cond_broadcast(&cc->done);
     }
     pthread_mutex_unlock(&cc->mutex);
     return STATUS_SUCCESS;
@@ -933,14 +962,18 @@ unix_reply_callback(void *args)
     pthread_mutex_lock(&cc->mutex);
     if (!cc->shutdown && cc->pending && p->seq == cc->seq)
     {
+        const uint32_t seq           = cc->seq;
+        const bool     wait_complete = cc->evt.kind == PAU_CB_BUFFER_SWITCH;
+
         cc->produced    = p->produced;
         cc->admitted    = p->admitted != 0;
         cc->result      = p->result;
         cc->reply_ready = true;
-        pthread_cond_broadcast(&cc->done);
-        if (cc->evt.kind == PAU_CB_BUFFER_SWITCH)
-            while (!cc->cycle_complete && !cc->shutdown)
-                pthread_cond_wait(&cc->done, &cc->mutex);
+        pthread_mutex_unlock(&cc->mutex);
+        pthread_cond_signal(&cc->replied);
+        pthread_mutex_lock(&cc->mutex);
+        while (wait_complete && cc->consumed_seq != seq && cc->seq == seq && !cc->shutdown)
+            pthread_cond_wait(&cc->consumed, &cc->mutex);
     }
     pthread_mutex_unlock(&cc->mutex);
     return STATUS_SUCCESS;
