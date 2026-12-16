@@ -4,6 +4,27 @@ All notable changes to PipeASIO are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to
 follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- A callback thread that was scheduled late could make the data loop drop the
+  *next* cycle and stall the PipeWire graph for the whole delivery timeout
+  (5 ms at 64 frames), seen as DSP load spikes and xruns without `realtime`
+  (#42). After the reply, the thread waited on a "cycle complete" flag that the
+  data loop clears when the next cycle begins, so a thread woken more than
+  about one period late found the flag already cleared and went back to sleep
+  until the timeout fired. It now waits on the cycle's sequence number, which
+  cannot be cleared out from under it.
+- The data loop and the callback thread no longer share one condition
+  variable. On the per-cycle path neither side signals while holding the
+  bridge mutex, which woke the other thread only for it to block again, and
+  the callback thread's "delivered" broadcast, whose only effect was to wake
+  the data loop for nothing, is gone.
+- The bridge mutexes between the PipeWire data loop and the callback thread now
+  inherit priority, so the real-time data loop no longer sleeps for as long as
+  a preempted callback thread holds a lock it needs (#42).
+
 ## [1.10.1] - 2026-12-10
 
 ### Changed
