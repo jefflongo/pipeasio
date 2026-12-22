@@ -4,6 +4,19 @@ All notable changes to PipeASIO are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to
 follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- A late callback thread could make the data loop drop the next cycle and stall
+  the graph for the whole delivery timeout, seen as DSP load spikes and xruns
+  without `realtime` (#42). The thread now waits on the cycle's sequence number
+  instead of a flag the next cycle clears.
+- The data loop now waits for the reply on a priority-inheriting mutex owned by
+  the callback thread, so the kernel runs that thread at the data loop's
+  priority while it works. This needs no real-time privileges and leaves
+  `realtime` off.
+
 ## [1.10.1] - 2026-12-10
 
 ### Changed
