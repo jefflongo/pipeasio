@@ -19,6 +19,7 @@
 
 /* Unixlib dispatch layer serving the PE front ends. */
 
+#define _GNU_SOURCE
 #define WINE_UNIX_LIB
 #define WIN32_LEAN_AND_MEAN
 #define WIN32_NO_STATUS
@@ -48,6 +49,9 @@
 
 /* Priority shared with the native callback thread. */
 #define PAU_PUMP_RT_PRIORITY PIPEASIO_RT_PRIO_DEFAULT
+
+/* Thread blocked on mutex is not woken by broadcast, polling rate of shutdown flag */
+#define PAU_DOORBELL_POLL_NS 20000000L
 
 enum token_kind
 {
@@ -142,6 +146,9 @@ typedef struct client_ctx
     /* RT/aux producer to PE pump bridge. */
     pthread_mutex_t prod_mutex;
     pthread_mutex_t mutex;
+    pthread_mutex_t call_mutex[2]; /* pump owns a priority-inheriting mutex call_mutex[call_idx] */
+    uint32_t        call_idx;
+    bool            pump_armed;
     pthread_cond_t  ready;
     pthread_cond_t  done;
     bool            sync_init;
@@ -156,7 +163,7 @@ typedef struct client_ctx
     pa_wait_params  evt;
     uint32_t        produced;
     bool            admitted;
-    bool            cycle_complete;
+    uint32_t        consumed_seq;
     int32_t         result;
 } client_ctx;
 
@@ -174,17 +181,36 @@ port_get(pa_handle handle)
 
 /* Bridge synchronization. */
 
+static int
+bridge_mutex_init(pthread_mutex_t *mutex)
+{
+    pthread_mutexattr_t attr;
+    int                 rc = pthread_mutexattr_init(&attr);
+
+    if (!rc)
+    {
+        pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
+        rc = pthread_mutex_init(mutex, &attr);
+        pthread_mutexattr_destroy(&attr);
+    }
+    return rc;
+}
+
 static bool
 bridge_init(client_ctx *cc)
 {
     pthread_condattr_t attr;
     int                rc;
-    if (pthread_mutex_init(&cc->prod_mutex, NULL))
+    if (bridge_mutex_init(&cc->prod_mutex))
         return false;
-    if (pthread_mutex_init(&cc->mutex, NULL))
+    if (bridge_mutex_init(&cc->mutex))
         goto err_prod;
-    if (pthread_cond_init(&cc->ready, NULL))
+    if (bridge_mutex_init(&cc->call_mutex[0]))
         goto err_mutex;
+    if (bridge_mutex_init(&cc->call_mutex[1]))
+        goto err_call0;
+    if (pthread_cond_init(&cc->ready, NULL))
+        goto err_call1;
     pthread_condattr_init(&attr);
     pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
     rc = pthread_cond_init(&cc->done, &attr);
@@ -196,6 +222,10 @@ bridge_init(client_ctx *cc)
 
 err_ready:
     pthread_cond_destroy(&cc->ready);
+err_call1:
+    pthread_mutex_destroy(&cc->call_mutex[1]);
+err_call0:
+    pthread_mutex_destroy(&cc->call_mutex[0]);
 err_mutex:
     pthread_mutex_destroy(&cc->mutex);
 err_prod:
@@ -209,15 +239,16 @@ bridge_reset(client_ctx *cc)
     if (!cc->sync_init)
         return;
     pthread_mutex_lock(&cc->mutex);
-    cc->pending        = false;
-    cc->delivered      = false;
-    cc->reply_ready    = false;
-    cc->shutdown       = false;
-    cc->rt_raised      = false;
-    cc->produced       = 0;
-    cc->admitted       = false;
-    cc->cycle_complete = false;
-    cc->result         = 0;
+    cc->pending      = false;
+    cc->delivered    = false;
+    cc->reply_ready  = false;
+    cc->shutdown     = false;
+    cc->rt_raised    = false;
+    cc->produced     = 0;
+    cc->admitted     = false;
+    cc->consumed_seq = cc->seq;
+    cc->pump_armed   = false;
+    cc->result       = 0;
     pthread_mutex_unlock(&cc->mutex);
 }
 
@@ -228,11 +259,11 @@ bridge_shutdown(client_ctx *cc)
     if (!cc->sync_init)
         return;
     pthread_mutex_lock(&cc->mutex);
-    cc->shutdown       = true;
-    cc->pending        = false;
-    cc->reply_ready    = true;
-    cc->admitted       = false;
-    cc->cycle_complete = true;
+    cc->shutdown     = true;
+    cc->pending      = false;
+    cc->reply_ready  = true;
+    cc->admitted     = false;
+    cc->consumed_seq = cc->seq;
     pthread_cond_broadcast(&cc->ready);
     pthread_cond_broadcast(&cc->done);
     pthread_mutex_unlock(&cc->mutex);
@@ -246,9 +277,52 @@ bridge_destroy(client_ctx *cc)
     bridge_shutdown(cc);
     pthread_cond_destroy(&cc->done);
     pthread_cond_destroy(&cc->ready);
+    pthread_mutex_destroy(&cc->call_mutex[1]);
+    pthread_mutex_destroy(&cc->call_mutex[0]);
     pthread_mutex_destroy(&cc->mutex);
     pthread_mutex_destroy(&cc->prod_mutex);
     cc->sync_init = false;
+}
+
+static int64_t
+ts_ns(const struct timespec *t)
+{
+    return (int64_t)t->tv_sec * 1000000000L + t->tv_nsec;
+}
+
+static bool
+bridge_wait_reply(client_ctx *cc, const struct timespec *deadline)
+{
+    while (!cc->reply_ready && !cc->shutdown)
+    {
+        struct timespec now, until;
+        int64_t         ns;
+
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        ns = ts_ns(&now) + PAU_DOORBELL_POLL_NS;
+        if (!cc->delivered)
+        {
+            if (ts_ns(&now) >= ts_ns(deadline))
+                return false;
+            if (ts_ns(deadline) < ns)
+                ns = ts_ns(deadline);
+        }
+        until = (struct timespec){ .tv_sec = ns / 1000000000L, .tv_nsec = ns % 1000000000L };
+
+        if (!cc->pump_armed)
+            pthread_cond_timedwait(&cc->done, &cc->mutex, &until);
+        else
+        {
+            const uint32_t idx = cc->call_idx;
+
+            pthread_mutex_unlock(&cc->mutex);
+            /* pump temporarily inherits data loop's priority while the mutex is not available */
+            if (!pthread_mutex_clocklock(&cc->call_mutex[idx], CLOCK_MONOTONIC, &until))
+                pthread_mutex_unlock(&cc->call_mutex[idx]);
+            pthread_mutex_lock(&cc->mutex);
+        }
+    }
+    return true;
 }
 
 static uint32_t
@@ -267,17 +341,16 @@ bridge_invoke_locked(client_ctx *cc, uint32_t kind, uint32_t index, uint32_t nfr
         return 0;
     }
     memset(&cc->evt, 0, sizeof(cc->evt));
-    cc->evt.version    = PIPEASIO_UNIX_ABI_VERSION;
-    cc->evt.seq        = ++cc->seq;
-    cc->evt.kind       = kind;
-    cc->evt.index      = index;
-    cc->evt.nframes    = nframes;
-    cc->evt.time_nsec  = pa_i64_from(time_nsec);
-    cc->evt.value      = value;
-    cc->pending        = true;
-    cc->delivered      = false;
-    cc->reply_ready    = false;
-    cc->cycle_complete = false;
+    cc->evt.version   = PIPEASIO_UNIX_ABI_VERSION;
+    cc->evt.seq       = ++cc->seq;
+    cc->evt.kind      = kind;
+    cc->evt.index     = index;
+    cc->evt.nframes   = nframes;
+    cc->evt.time_nsec = pa_i64_from(time_nsec);
+    cc->evt.value     = value;
+    cc->pending       = true;
+    cc->delivered     = false;
+    cc->reply_ready   = false;
     pthread_cond_signal(&cc->ready);
     clock_gettime(CLOCK_MONOTONIC, &deadline);
     deadline.tv_nsec += cc->rt_deadline_ns > 0 ? cc->rt_deadline_ns : PAU_RT_DEADLINE_FLOOR_NS;
@@ -286,16 +359,11 @@ bridge_invoke_locked(client_ctx *cc, uint32_t kind, uint32_t index, uint32_t nfr
         deadline.tv_nsec -= 1000000000L;
         ++deadline.tv_sec;
     }
-    while (!cc->reply_ready && !cc->shutdown)
+    if (!bridge_wait_reply(cc, &deadline))
     {
-        int rc = cc->delivered ? pthread_cond_wait(&cc->done, &cc->mutex)
-                               : pthread_cond_timedwait(&cc->done, &cc->mutex, &deadline);
-        if (rc && !cc->delivered)
-        {
-            cc->pending = false;
-            pthread_mutex_unlock(&cc->mutex);
-            return 0;
-        }
+        cc->pending = false;
+        pthread_mutex_unlock(&cc->mutex);
+        return 0;
     }
     if (cc->reply_ready && !cc->shutdown)
     {
@@ -304,8 +372,8 @@ bridge_invoke_locked(client_ctx *cc, uint32_t kind, uint32_t index, uint32_t nfr
     }
     if (kind != PAU_CB_BUFFER_SWITCH)
     {
-        cc->pending        = false;
-        cc->cycle_complete = true;
+        cc->pending      = false;
+        cc->consumed_seq = cc->seq;
         pthread_cond_broadcast(&cc->done);
     }
     pthread_mutex_unlock(&cc->mutex);
@@ -316,8 +384,8 @@ static void
 bridge_complete_locked(client_ctx *cc)
 {
     pthread_mutex_lock(&cc->mutex);
-    cc->pending        = false;
-    cc->cycle_complete = true;
+    cc->pending      = false;
+    cc->consumed_seq = cc->seq;
     pthread_cond_broadcast(&cc->done);
     pthread_mutex_unlock(&cc->mutex);
 }
@@ -899,11 +967,22 @@ unix_wait_callback(void *args)
     }
 
     pthread_mutex_lock(&cc->mutex);
+    if (!cc->pump_armed && !cc->shutdown)
+    {
+        pthread_mutex_lock(&cc->call_mutex[cc->call_idx]);
+        cc->pump_armed = true;
+        pthread_cond_broadcast(&cc->done);
+    }
     while (!(cc->pending && !cc->delivered) && !cc->shutdown)
         pthread_cond_wait(&cc->ready, &cc->mutex);
     if (cc->shutdown)
     {
         p->shutdown = 1;
+        if (cc->pump_armed)
+        {
+            cc->pump_armed = false;
+            pthread_mutex_unlock(&cc->call_mutex[cc->call_idx]);
+        }
     }
     else
     {
@@ -913,7 +992,6 @@ unix_wait_callback(void *args)
         p->delivered    = 1;
         p->shutdown     = 0;
         cc->delivered   = true;
-        pthread_cond_broadcast(&cc->done);
     }
     pthread_mutex_unlock(&cc->mutex);
     return STATUS_SUCCESS;
@@ -931,15 +1009,23 @@ unix_reply_callback(void *args)
         return STATUS_INVALID_HANDLE;
 
     pthread_mutex_lock(&cc->mutex);
-    if (!cc->shutdown && cc->pending && p->seq == cc->seq)
+    if (!cc->shutdown && cc->pump_armed && cc->pending && p->seq == cc->seq)
     {
+        const uint32_t seq = cc->seq;
+        const uint32_t idx = cc->call_idx;
+
+        pthread_mutex_lock(
+                &cc->call_mutex[idx ^ 1]); /* claim second mutex before releasing first */
         cc->produced    = p->produced;
         cc->admitted    = p->admitted != 0;
         cc->result      = p->result;
         cc->reply_ready = true;
-        pthread_cond_broadcast(&cc->done);
+        cc->call_idx    = idx ^ 1;
+        pthread_mutex_unlock(&cc->mutex);
+        pthread_mutex_unlock(&cc->call_mutex[idx]); /* wake data loop */
+        pthread_mutex_lock(&cc->mutex);
         if (cc->evt.kind == PAU_CB_BUFFER_SWITCH)
-            while (!cc->cycle_complete && !cc->shutdown)
+            while (cc->consumed_seq != seq && cc->seq == seq && !cc->shutdown)
                 pthread_cond_wait(&cc->done, &cc->mutex);
     }
     pthread_mutex_unlock(&cc->mutex);
